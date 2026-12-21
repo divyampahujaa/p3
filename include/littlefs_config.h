@@ -1,0 +1,2 @@
+#define FILESYSTEM LittleFS
+#define FORMAT_LITTLEFS_IF_FAILED false
