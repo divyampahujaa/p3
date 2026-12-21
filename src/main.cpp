@@ -70,7 +70,7 @@ void setup()
 
     Serial.println("Display initialisation succeeded");
 
-    dma_display->setBrightness8(180);
+    dma_display->setBrightness8(255);
     dma_display->clearScreen();
 
     gifPlayer = new GIFPlayer(dma_display);
@@ -83,37 +83,40 @@ void setup()
 
 void loop()
 {
-    File root = FILESYSTEM.open("/gifs");
+    std::vector<String> gifPaths;
 
-    if (!root || !root.isDirectory()) {
-        Serial.println("GIF directory not found: /gifs");
-        if (root) {
-            root.close();
-        }
-        delay(3000);
-        return;
-    }
+    // 1. Scan /gifs and close root BEFORE opening any GIF files
+    {
+        File root = FILESYSTEM.open("/gifs");
 
-    File entry = root.openNextFile();
-
-    while (entry) {
-        if (!entry.isDirectory()) {
-            String path = entry.path();
-
-            entry.close();
-
-            if (path.endsWith(".gif") ||
-                path.endsWith(".GIF")) {
-                gifPlayer->showGIF(path.c_str());
+        if (!root || !root.isDirectory()) {
+            Serial.println("GIF directory not found: /gifs");
+            if (root) {
+                root.close();
             }
-        } else {
-            entry.close();
+            delay(3000);
+            return;
         }
 
-        entry = root.openNextFile();
+        File entry = root.openNextFile();
+        while (entry) {
+            if (!entry.isDirectory()) {
+                String path = entry.path();
+                if (path.endsWith(".gif") || path.endsWith(".GIF")) {
+                    gifPaths.push_back(path);
+                }
+            }
+            entry.close();
+            entry = root.openNextFile();
+        }
+
+        root.close();
     }
 
-    root.close();
+    // 2. Now safely play every collected GIF
+    for (const String &path : gifPaths) {
+        gifPlayer->showGIF(path.c_str());
+    }
 
     Serial.println("GIF playlist complete");
     delay(1000);

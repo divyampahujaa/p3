@@ -8,17 +8,58 @@
 #include "GIFPlayer.hpp"
 #include <littlefs_config.h>
 
+
 GIFPlayer *GIFPlayer::instance = nullptr;
+
+// --------------------------------------------------
+// Custom Allocator Callbacks Required by AnimatedGIF
+// --------------------------------------------------
+
+// PSRAM allocator for the GIF file and COOKED frame buffer
+static void *GIFAlloc(uint32_t u32Size)
+{
+    // Allocate in PSRAM if available, otherwise internal SRAM
+    return psramFound() ? ps_malloc(u32Size) : malloc(u32Size);
+}
+
+static void GIFFree(void *p)
+{
+    if (p) {
+        free(p);
+    }
+}
 
 // constructor
 GIFPlayer::GIFPlayer(MatrixPanel_I2S_DMA *display) 
   : x_offset(0),
     y_offset(0),
-    dma_display(display)
+    dma_display(display),
+    gifBuffer(nullptr),
+    gifBufferSize(0),
+    frameBuffer(nullptr),
+    frameBufferSize(0)
 {   
     instance = this;
     gif.begin(LITTLE_ENDIAN_PIXELS); // Initialise GIF decoder
+
+    if (psramFound()) {
+        Serial.printf("PSRAM ready! Free PSRAM: %u bytes\n", ESP.getFreePsram());
+    }
+
     Serial.printf("GIFPlayer initialised successfully\n");
+}
+
+// to free up PSRAM when GIFPlayer is destroyed
+GIFPlayer::~GIFPlayer()
+{   
+    if (frameBuffer) {
+        free(frameBuffer);
+        frameBuffer = nullptr;
+    }
+    if (gifBuffer) {
+        free(gifBuffer);
+        gifBuffer = nullptr;
+    }
 }
 
 // --------------------------------------------------
@@ -32,24 +73,52 @@ void GIFPlayer::showGIF(const char *name)
 
     Serial.printf("Playing: %s\n", name);
 
-    if (!gif.open(
-        name,
-        GIFOpenFile,
-        GIFCloseFile,
-        GIFReadFile,
-        GIFSeekFile,
-        GIFDraw
-    )) {
-        Serial.println("Could not open GIF");
+    // 1. Read GIF file from LittleFS into PSRAM
+    File file = FILESYSTEM.open(name, FILE_READ);
+    if (!file) {
+        Serial.printf("Failed to open GIF: %s\n", name);
         return;
     }
 
+    size_t fileSize = file.size();
+    if (fileSize == 0) {
+        file.close();
+        return;
+    }
+
+    if (fileSize > gifBufferSize) {
+        if (gifBuffer) {
+            free(gifBuffer);
+            gifBuffer = nullptr;
+        }
+
+        gifBuffer = (uint8_t *) GIFAlloc(fileSize);
+        if (!gifBuffer) {
+            Serial.printf("Failed to allocate %u bytes in PSRAM\n", fileSize);
+            gifBufferSize = 0;
+            file.close();
+            return;
+        }
+        gifBufferSize = fileSize;
+    }
+
+    size_t bytesRead = file.read(gifBuffer, fileSize);
+    file.close();
+
+    if (bytesRead != fileSize) {
+        Serial.println("Error reading GIF into PSRAM");
+        return;
+    }
+
+    // 2. Open GIF directly from PSRAM
+    if (!gif.open(gifBuffer, fileSize, GIFDraw)) {
+        Serial.println("AnimatedGIF failed to open buffer");
+        return;
+    }
+
+    // 3. Attach Internal SRAM Turbo buffer AFTER gif.open()
     int gifWidth = gif.getCanvasWidth();
     int gifHeight = gif.getCanvasHeight();
-
-    // Centre GIF on the matrix
-    x_offset = (dma_display->width() - gifWidth) / 2;
-    y_offset = (dma_display->height() - gifHeight) / 2;
 
     Serial.printf(
         "GIF size: %d x %d\n",
@@ -57,71 +126,52 @@ void GIFPlayer::showGIF(const char *name)
         gifHeight
     );
 
+    // 4. Allocate & attach COOKED FrameBuf in PSRAM (3 bytes/pixel + safety margin)
+    size_t neededFrameBytes = ((size_t)(gifWidth) * gifHeight * 3) + 64;
+    if (neededFrameBytes > frameBufferSize) {
+        if (frameBuffer) {
+            free(frameBuffer);
+            frameBuffer = nullptr;
+        }
+        frameBuffer = (uint8_t *) GIFAlloc(neededFrameBytes);
+        if (!frameBuffer) {
+            Serial.println("Failed to allocate FrameBuf in PSRAM");
+            frameBufferSize = 0;
+            gif.close();
+            return;
+        }
+        frameBufferSize = neededFrameBytes;
+    }
+
+    gif.setFrameBuf(frameBuffer);
+    gif.setDrawType(GIF_DRAW_COOKED);
+
+    x_offset = (dma_display->width() - gifWidth) / 2;
+    y_offset = (dma_display->height() - gifHeight) / 2;
+
     dma_display->clearScreen();
 
-    // Play until the GIF finishes
-    while (gif.playFrame(true, nullptr)) {
+    // 4. Unthrottled decode + precise frame timing
+    int frameDelayMs = 0;
+    while (true) {
+        unsigned long frameStart = millis();
+
+        // 'false' prevents AnimatedGIF from blocking inside delay()
+        int result = gif.playFrame(false, &frameDelayMs);
+        if (result <= 0) {
+            break; // GIF finished or error
+        }
+
+        // Wait only the remaining time after decoding & DMA push finished
+        unsigned long elapsed = millis() - frameStart;
+        if (frameDelayMs > (int)elapsed) {
+            delay(frameDelayMs - elapsed);
+        }
         yield();
     }
 
     gif.close();
-
     Serial.println("GIF finished");
-}
-
-// --------------------------------------------------
-// GIF file callbacks
-// --------------------------------------------------
-void *GIFPlayer::GIFOpenFile(const char *fname, int32_t *pSize)
-{
-    Serial.printf("Opening GIF: %s\n", fname);
-
-    instance->gifFile = FILESYSTEM.open(fname, FILE_READ);
-
-    if (!instance->gifFile) {
-        Serial.println("Failed to open GIF");
-        return nullptr;
-    }
-
-    *pSize = instance->gifFile.size();
-    return &instance->gifFile;
-}
-
-void GIFPlayer::GIFCloseFile(void *pHandle)
-{
-    File *file = static_cast<File *>(pHandle);
-
-    if (file && *file) {
-        file->close();
-    }
-}
-
-int32_t GIFPlayer::GIFReadFile(GIFFILE *pFile, uint8_t *pBuf, int32_t iLen)
-{
-    File *file = static_cast<File *>(pFile->fHandle);
-
-    if (!file || !(*file)) {
-        return 0;
-    }
-
-    int32_t bytesRead = file->read(pBuf, iLen);
-    pFile->iPos = file->position();
-
-    return bytesRead;
-}
-
-int32_t GIFPlayer::GIFSeekFile(GIFFILE *pFile, int32_t iPosition)
-{
-    File *file = static_cast<File *>(pFile->fHandle);
-
-    if (!file || !(*file)) {
-        return 0;
-    }
-
-    file->seek(iPosition);
-    pFile->iPos = file->position();
-
-    return pFile->iPos;
 }
 
 // --------------------------------------------------
@@ -159,24 +209,9 @@ void GIFPlayer::GIFDraw(GIFDRAW *pDraw)
         return;
     }
 
-    uint8_t *pixels = pDraw->pPixels;
-    uint16_t *palette = pDraw->pPalette;
+    // In GIF_DRAW_COOKED mode, pPixels already contains 16-bit RGB565 pixels
+    // with transparency and frame disposal already composited!
+    uint16_t *cookedPixels = reinterpret_cast<uint16_t *>(pDraw->pPixels) + sourceStart;
 
-    pixels += sourceStart;
-
-    for (int x = 0; x < width; x++) {
-        uint8_t index = pixels[x];
-
-        // Preserve transparent pixels
-        if (pDraw->ucHasTransparency &&
-            index == pDraw->ucTransparent) {
-            continue;
-        }
-
-        instance->dma_display->drawPixel(
-            startX + x,
-            y,
-            palette[index]
-        );
-    }
+    instance->dma_display->drawRGBBitmap(startX, y, cookedPixels, width, 1);
 }

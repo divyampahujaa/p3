@@ -5,6 +5,7 @@
 #include <LittleFS.h>
 #include <AnimatedGIF.h>
 #include <littlefs_config.h>
+#include <esp_heap_caps.h>
 #include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
 
 class GIFPlayer {
@@ -13,17 +14,15 @@ class GIFPlayer {
         File gifFile;
         MatrixPanel_I2S_DMA *dma_display;
         AnimatedGIF gif;
-        
+
+        uint8_t *gifBuffer;   // PSRAM buffer for compressed GIF file
+        size_t gifBufferSize;
+
+        uint8_t *frameBuffer;  // PSRAM buffer for COOKED RGB565 frame
+        size_t frameBufferSize;
+
         static GIFPlayer *instance;
 
-        // --------------------------------------------------
-        // GIF file callbacks
-        // --------------------------------------------------
-        static void *GIFOpenFile(const char *fname, int32_t *pSize);
-        static void GIFCloseFile(void *pHandle);
-        static int32_t GIFReadFile(GIFFILE *pFile, uint8_t *pBuf, int32_t iLen);
-        static int32_t GIFSeekFile(GIFFILE *pFile, int32_t iPosition);
-        
         // --------------------------------------------------
         // GIF drawing callback
         // --------------------------------------------------
@@ -31,5 +30,6 @@ class GIFPlayer {
 
     public:
         GIFPlayer(MatrixPanel_I2S_DMA *display);
+        ~GIFPlayer();
         void showGIF(const char *name);
 };
