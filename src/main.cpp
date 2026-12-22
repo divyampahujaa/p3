@@ -7,6 +7,7 @@
 #include "hub75_config.h"
 #include "littlefs_config.h"
 #include "GIFPlayer.hpp"
+#include "DiscRotator.hpp"
 
 // --------------------------------------------------
 // HUB75 configuration
@@ -22,7 +23,7 @@ HUB75_I2S_CFG::i2s_pins pins = {
 
 MatrixPanel_I2S_DMA *dma_display = nullptr;
 GIFPlayer *gifPlayer = nullptr;
-
+DiscRotator *discRotator = nullptr;
 // --------------------------------------------------
 // Setup
 // --------------------------------------------------
@@ -76,13 +77,20 @@ void setup()
     gifPlayer = new GIFPlayer(dma_display);
     Serial.println("GIF player ready");
     gifPlayer->loadPlaylistFromFolder("/gifs");
-}
 
+    discRotator = new DiscRotator(dma_display);
+    discRotator->setRPM(25.0f);
+    if (!discRotator->loadFromFile("/img1.png")) {
+        Serial.println("Could not load /img1.png");
+    }
+}
 // --------------------------------------------------
 // Main loop
 // --------------------------------------------------
 
 void loop()
 {
-  gifPlayer->playNext();
+//   gifPlayer->playNext();
+    discRotator->update();
+  
 }

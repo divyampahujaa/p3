@@ -275,7 +275,7 @@ void GIFPlayer::GIFDraw(GIFDRAW *pDraw)
 
     // In GIF_DRAW_COOKED mode, pPixels already contains 16-bit RGB565 pixels
     // with transparency and frame disposal already composited!
-    uint16_t *cookedPixels = reinterpret_cast<uint16_t *>(pDraw->pPixels) + sourceStart;
+    uint16_t *cookedPixels = (uint16_t *)(pDraw->pPixels) + sourceStart;
 
     instance->dma_display->drawRGBBitmap(startX, y, cookedPixels, width, 1);
 }
