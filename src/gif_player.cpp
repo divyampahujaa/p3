@@ -22,10 +22,11 @@ static void *GIFAlloc(uint32_t u32Size)
     return psramFound() ? ps_malloc(u32Size) : malloc(u32Size);
 }
 
-static void GIFFree(void *p)
+static void GIFfree(void *p)
 {
     if (p) {
         free(p);
+        p = nullptr;
     }
 }
 
@@ -34,8 +35,7 @@ GIFPlayer::GIFPlayer(MatrixPanel_I2S_DMA *display)
   : x_offset(0),
     y_offset(0),
     dma_display(display),
-    gifBuffer(nullptr),
-    gifBufferSize(0),
+    currentGIFIndex(0),
     frameBuffer(nullptr),
     frameBufferSize(0)
 {   
@@ -52,71 +52,138 @@ GIFPlayer::GIFPlayer(MatrixPanel_I2S_DMA *display)
 // to free up PSRAM when GIFPlayer is destroyed
 GIFPlayer::~GIFPlayer()
 {   
-    if (frameBuffer) {
-        free(frameBuffer);
-        frameBuffer = nullptr;
+    GIFfree(frameBuffer);
+    clearPlaylist();
+}
+
+// --------------------------------------------------
+// Clear existing playlist from PSRAM
+// --------------------------------------------------
+void GIFPlayer::clearPlaylist()
+{
+    for (auto &gif : playlist) {
+       GIFfree(gif.gifBuffer);
     }
-    if (gifBuffer) {
-        free(gifBuffer);
-        gifBuffer = nullptr;
+    playlist.clear();
+    currentGIFIndex = 0;
+}
+
+// --------------------------------------------------
+// Load all GIFs from a folder into PSRAM  
+// --------------------------------------------------
+bool GIFPlayer::loadPlaylistFromFolder(const char *folderPath)
+{
+    // 1. Scan folderPath and close root BEFORE opening any GIF files
+    vector<String> gifPaths;
+    File root = FILESYSTEM.open(folderPath);
+
+    if (!root || !root.isDirectory()) {
+        Serial.printf("GIF directory not found: %s\n", folderPath);
+        if (root) {
+            root.close();
+        }
+        delay(3000);
+        return false;
     }
+
+    File entry = root.openNextFile();
+    while (entry) {
+        if (!entry.isDirectory()) {
+            String path = entry.path();
+            if (path.endsWith(".gif") || path.endsWith(".GIF")) {
+                gifPaths.push_back(path);
+            }
+        }
+        entry.close();
+        entry = root.openNextFile();
+    }
+
+    root.close();
+
+    if (gifPaths.empty()) {
+        Serial.printf("No GIFs found in %s\n", folderPath);
+        return false;
+    }
+
+    // 2. Free previous PSRAM playlist before loading the new set
+    clearPlaylist();
+
+    // 3. Now build the playlist in PSRAM
+    for (auto &path:gifPaths) {
+        File file = FILESYSTEM.open(path, FILE_READ);
+        if (!file) {
+            Serial.printf("Failed to open GIF: %s\n", path.c_str());
+            continue;
+        }
+
+        size_t fileSize = file.size();
+        if (fileSize == 0) {
+            file.close();
+            return false;
+        }
+
+        uint8_t *gifBuffer = (uint8_t *) GIFAlloc(fileSize);
+
+        if (!gifBuffer) {
+            Serial.printf("PSRAM alloc failed for %s (%u bytes)\n", path.c_str(), fileSize);
+            file.close();
+            continue;
+        }
+
+        size_t bytesRead = file.read(gifBuffer, fileSize);
+        file.close();
+
+        if (bytesRead != fileSize || fileSize < 6 || memcmp(gifBuffer, "GIF8", 4) != 0) {
+            Serial.printf("Invalid or incomplete GIF: %s\n", path.c_str());
+            GIFfree(gifBuffer);
+            continue;
+        }
+
+        CachedGIF cachedGif = { path, gifBuffer, fileSize };
+        playlist.push_back(cachedGif);
+
+        Serial.printf("Cached in PSRAM: %s (%u bytes)\n", path.c_str(), fileSize);
+    }
+
+    Serial.printf("Loaded %u GIFs into PSRAM. Free PSRAM: %lu bytes\n", playlist.size(), ESP.getFreePsram());
+    return !playlist.empty();
+}
+
+// --------------------------------------------------
+// Play Next Cached GIF in PSRAM Loop. Round robin through the playlist.
+// --------------------------------------------------
+void GIFPlayer::playNext()
+{
+    if (playlist.empty() || !dma_display) {
+        delay(100);
+        return;
+    }
+
+    if (currentGIFIndex >= playlist.size()) {
+        currentGIFIndex = 0;
+    }
+
+    playGIF(playlist[currentGIFIndex]);
+    currentGIFIndex = (currentGIFIndex + 1) % playlist.size();
 }
 
 // --------------------------------------------------
 // Play one GIF
 // --------------------------------------------------
-void GIFPlayer::showGIF(const char *name)
+void GIFPlayer::playGIF(const CachedGIF &cachedGif)
 {
     if (!dma_display) {
         return;
     }
 
-    Serial.printf("Playing: %s\n", name);
+    Serial.printf("Playing: %s\n", cachedGif.name.c_str());
 
-    // 1. Read GIF file from LittleFS into PSRAM
-    File file = FILESYSTEM.open(name, FILE_READ);
-    if (!file) {
-        Serial.printf("Failed to open GIF: %s\n", name);
-        return;
-    }
-
-    size_t fileSize = file.size();
-    if (fileSize == 0) {
-        file.close();
-        return;
-    }
-
-    if (fileSize > gifBufferSize) {
-        if (gifBuffer) {
-            free(gifBuffer);
-            gifBuffer = nullptr;
-        }
-
-        gifBuffer = (uint8_t *) GIFAlloc(fileSize);
-        if (!gifBuffer) {
-            Serial.printf("Failed to allocate %u bytes in PSRAM\n", fileSize);
-            gifBufferSize = 0;
-            file.close();
-            return;
-        }
-        gifBufferSize = fileSize;
-    }
-
-    size_t bytesRead = file.read(gifBuffer, fileSize);
-    file.close();
-
-    if (bytesRead != fileSize) {
-        Serial.println("Error reading GIF into PSRAM");
-        return;
-    }
-
-    // 2. Open GIF directly from PSRAM
-    if (!gif.open(gifBuffer, fileSize, GIFDraw)) {
+    // 1. Open GIF directly from PSRAM
+    if (!gif.open(cachedGif.gifBuffer, cachedGif.gifBufferSize, GIFDraw)) {
         Serial.println("AnimatedGIF failed to open buffer");
         return;
     }
 
-    // 3. Attach Internal SRAM Turbo buffer AFTER gif.open()
     int gifWidth = gif.getCanvasWidth();
     int gifHeight = gif.getCanvasHeight();
 
@@ -126,13 +193,10 @@ void GIFPlayer::showGIF(const char *name)
         gifHeight
     );
 
-    // 4. Allocate & attach COOKED FrameBuf in PSRAM (3 bytes/pixel + safety margin)
+    // 2. Allocate & attach COOKED FrameBuf in PSRAM (3 bytes/pixel + safety margin)
     size_t neededFrameBytes = ((size_t)(gifWidth) * gifHeight * 3) + 64;
     if (neededFrameBytes > frameBufferSize) {
-        if (frameBuffer) {
-            free(frameBuffer);
-            frameBuffer = nullptr;
-        }
+        GIFfree(frameBuffer);
         frameBuffer = (uint8_t *) GIFAlloc(neededFrameBytes);
         if (!frameBuffer) {
             Serial.println("Failed to allocate FrameBuf in PSRAM");
