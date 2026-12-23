@@ -8,7 +8,7 @@
 class DiscRotator {
     private:
         static constexpr int SIZE = 64;
-
+    
         MatrixPanel_I2S_DMA *dma_display;
         PNG png;
 
@@ -19,6 +19,7 @@ class DiscRotator {
         float angularSpeedRad;
         unsigned long lastUpdateMs;
         bool hasImage;
+        bool isPaused = false;
 
         static DiscRotator *instance;
         static int pngDrawCallback(PNGDRAW *pDraw);
@@ -32,4 +33,12 @@ class DiscRotator {
         void setRPM(float rpm);
         void update();
         bool isReady() const { return hasImage; }
+
+        void pause() { isPaused = true; }
+        void resume() {
+            isPaused = false;
+            lastUpdateMs = millis(); // Reset timer so angle continues smoothly without jumping
+        }
+        bool paused() const { return isPaused; }
+
 };

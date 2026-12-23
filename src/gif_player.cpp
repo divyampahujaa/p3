@@ -46,6 +46,8 @@ GIFPlayer::GIFPlayer(MatrixPanel_I2S_DMA *display)
         Serial.printf("PSRAM ready! Free PSRAM: %u bytes\n", ESP.getFreePsram());
     }
 
+    playlistMutex = xSemaphoreCreateMutex();
+
     Serial.printf("GIFPlayer initialised successfully\n");
 }
 
@@ -54,6 +56,9 @@ GIFPlayer::~GIFPlayer()
 {   
     GIFfree(frameBuffer);
     clearPlaylist();
+    if (playlistMutex) {
+        vSemaphoreDelete(playlistMutex);
+    }
 }
 
 // --------------------------------------------------
@@ -61,11 +66,13 @@ GIFPlayer::~GIFPlayer()
 // --------------------------------------------------
 void GIFPlayer::clearPlaylist()
 {
-    for (auto &gif : playlist) {
-       GIFfree(gif.gifBuffer);
-    }
+    xSemaphoreTake(playlistMutex, portMAX_DELAY);
+    // for (auto &gif : playlist) {
+    //    GIFfree(gif.gifBuffer);
+    // }
     playlist.clear();
     currentGIFIndex = 0;
+    xSemaphoreGive(playlistMutex);
 }
 
 // --------------------------------------------------
@@ -154,17 +161,38 @@ bool GIFPlayer::loadPlaylistFromFolder(const char *folderPath)
 // --------------------------------------------------
 void GIFPlayer::playNext()
 {
-    if (playlist.empty() || !dma_display) {
+    if (!dma_display) {
         delay(100);
         return;
     }
 
-    if (currentGIFIndex >= playlist.size()) {
-        currentGIFIndex = 0;
+    CachedGIF currentCopy = { "", nullptr, 0 };
+
+    xSemaphoreTake(playlistMutex, portMAX_DELAY);
+    // Swap in pendingPlaylist ONLY when we have finished a full cycle (index == 0)
+    if (currentGIFIndex == 0 && !pendingPlaylist.empty()) {
+        playlist = std::move(pendingPlaylist);
+        pendingPlaylist.clear();
+        activeSet = pendingSet; // Exposes the new active set!
+        pendingSet = '\0';
+        Serial.printf("[GIFPlayer] Switched to staged PSRAM playlist (%u GIFs)\n", playlist.size());
     }
 
-    playGIF(playlist[currentGIFIndex]);
-    currentGIFIndex = (currentGIFIndex + 1) % playlist.size();
+    if (!playlist.empty()) {
+        if (currentGIFIndex >= playlist.size()) {
+            currentGIFIndex = 0;
+        }
+        currentCopy = playlist[currentGIFIndex];
+        currentGIFIndex = (currentGIFIndex + 1) % playlist.size();
+    }
+    xSemaphoreGive(playlistMutex);
+
+    if (!currentCopy.gifBuffer) {
+        delay(100);
+        return;
+    }
+
+    playGIF(currentCopy);
 }
 
 // --------------------------------------------------
@@ -215,24 +243,29 @@ void GIFPlayer::playGIF(const CachedGIF &cachedGif)
 
     dma_display->clearScreen();
 
+    uint32_t gifStartMs = millis();
+
     // 4. Unthrottled decode + precise frame timing
     int frameDelayMs = 0;
-    while (true) {
-        unsigned long frameStart = millis();
 
-        // 'false' prevents AnimatedGIF from blocking inside delay()
-        int result = gif.playFrame(false, &frameDelayMs);
-        if (result <= 0) {
-            break; // GIF finished or error
-        }
+    do {
+        while (true) {
+            unsigned long frameStart = millis();
 
-        // Wait only the remaining time after decoding & DMA push finished
-        unsigned long elapsed = millis() - frameStart;
-        if (frameDelayMs > (int)elapsed) {
-            delay(frameDelayMs - elapsed);
+            // 'false' prevents AnimatedGIF from blocking inside delay()
+            int result = gif.playFrame(false, &frameDelayMs);
+            if (result <= 0) {
+                break; // GIF finished or error
+            }
+
+            // Wait only the remaining time after decoding & DMA push finished
+            unsigned long elapsed = millis() - frameStart;
+            if (frameDelayMs > (int)elapsed) {
+                delay(frameDelayMs - elapsed);
+            }
+            yield();
         }
-        yield();
-    }
+    } while (millis() - gifStartMs < 20000);
 
     gif.close();
     Serial.println("GIF finished");
@@ -278,4 +311,26 @@ void GIFPlayer::GIFDraw(GIFDRAW *pDraw)
     uint16_t *cookedPixels = (uint16_t *)(pDraw->pPixels) + sourceStart;
 
     instance->dma_display->drawRGBBitmap(startX, y, cookedPixels, width, 1);
+}
+
+void GIFPlayer::setExternalPlaylist(char setName, std::vector<CachedGIF> &&newPlaylist)
+{
+    if (newPlaylist.empty()) return;
+
+    xSemaphoreTake(playlistMutex, portMAX_DELAY);
+    if (playlist.empty()) {
+        // First boot: activate immediately since nothing is playing yet
+        playlist = std::move(newPlaylist);
+        activeSet = setName;
+        currentGIFIndex = 0;
+        Serial.printf("[GIFPlayer] Activated initial PSRAM playlist (%u GIFs)\n", playlist.size());
+    } else {
+        // Stage for swap after the current 5-GIF cycle completes
+        pendingPlaylist = std::move(newPlaylist);
+        pendingSet = setName;
+        Serial.printf("[GIFPlayer] Staged next PSRAM playlist (%u GIFs) — will switch after current set\n", pendingPlaylist.size());
+    }
+    xSemaphoreGive(playlistMutex);
+
+    Serial.printf("[GIFPlayer] Activated new PSRAM playlist (%u GIFs)\n", playlist.size());
 }

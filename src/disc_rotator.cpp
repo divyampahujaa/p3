@@ -51,6 +51,7 @@ void DiscRotator::clear()
     hasImage = false;
     currentAngleRad = 0.0f;
     lastUpdateMs = 0;
+    isPaused = false;
 
     size_t bufBytes = SIZE * SIZE * sizeof(uint16_t);
     if (sourceImage) {
@@ -216,7 +217,7 @@ static inline uint16_t bilinearRGB565(uint16_t c00, uint16_t c10, uint16_t c01, 
 
 void DiscRotator::update()
 {
-    if (!dma_display || !hasImage || !sourceImage || !frameBuffer) {
+    if (!dma_display || !hasImage || !sourceImage || !frameBuffer || isPaused) {
         return;
     }
 

@@ -27,10 +27,18 @@ class GIFPlayer {
         vector<CachedGIF> playlist; // Vector to hold current playlist of GIFs
         int currentGIFIndex;
 
+        vector<CachedGIF> pendingPlaylist; // Vector to hold next playlist of GIFs
+    
         uint8_t *frameBuffer;  // PSRAM buffer for COOKED RGB565 frame
         size_t frameBufferSize;
 
         static GIFPlayer *instance;
+
+        SemaphoreHandle_t playlistMutex = nullptr;
+
+        volatile char activeSet = '\0';
+        char pendingSet = '\0';
+
 
         // --------------------------------------------------
         // GIF drawing callback
@@ -52,4 +60,8 @@ class GIFPlayer {
 
         bool hasPlaylist() const { return !playlist.empty(); }
         void playGIF(const CachedGIF &cachedGif);
+
+        void setExternalPlaylist(char setName, vector<CachedGIF> &&newPlaylist);
+
+        char getActiveSet() const { return activeSet; }
 };
